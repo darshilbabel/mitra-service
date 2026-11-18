@@ -56,14 +56,7 @@ def format_message_as_per_openai_format(chats, intro=None):
 
 # capture_input disabled — chats may be CompanyChat model instances (not serializable)
 def format_message_as_per_bedrock_format(chats, intro=None, other_info=None):
-    chats_count = len(chats) if hasattr(chats, '__len__') else None
-    logger.info(
-        f"[format_message_as_per_bedrock_format] start | chats_type={type(chats).__name__} "
-        f"chats_count={chats_count} has_intro={bool(intro)} "
-        f"intro_len={len(intro) if intro else 0} other_info_keys={list(other_info.keys()) if other_info else None}"
-    )
-    ai_user = Profile.objects.values("id").get(id=1)
-    logger.info(f"[format_message_as_per_bedrock_format] ai_user_id={ai_user.get('id')}")
+    ai_user = get_ai_profile()
     if intro:
         if other_info:
             user_name = other_info.get('first_name', None)
@@ -109,13 +102,7 @@ def format_message_as_per_bedrock_format(chats, intro=None, other_info=None):
             chat_message = chat.get("message")
             chat_translated_message = chat.get("translated_message")
 
-        else:
-            logger.info(
-                f"[format_message_as_per_bedrock_format] chat[{idx}] unsupported type={type(chat).__name__}, "
-                f"treated as assistant with empty fields"
-            )
-
-        if chat_receiver == ai_user.get("id"):
+        if chat_receiver == ai_user.id:
             user_message = chat_message
             used_translation = False
             if chat_translated_message is not None and chat_translated_message != '':
@@ -131,14 +118,13 @@ def format_message_as_per_bedrock_format(chats, intro=None, other_info=None):
                 'content': [{'text': user_message}]
             })
         else:
-            logger.info(
-                f"[format_message_as_per_bedrock_format] chat[{idx}] role=assistant type={type(chat).__name__} "
-                f"receiver={chat_receiver} message_len={len(chat_message) if chat_message else 0}"
-            )
-            messages.append({
-                'role': 'assistant',
-                "content": [{'text': chat_message}]
-            })
+            if len(messages) > 0 and messages[-1].get("role") == "assistant":
+                messages[-1]["content"] = [{'text': chat_message}]
+            else:
+                messages.append({
+                    'role': 'assistant',
+                    "content": [{'text': chat_message}]
+                })
 
     if not messages or messages[0].get('role') != 'user':
         logger.info(

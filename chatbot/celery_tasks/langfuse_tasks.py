@@ -17,15 +17,14 @@ async def chatbot_response(companybot: CompanyBot, input: dict, stage: str | Non
     try:
         messages = input.get("messages")
 
+        step = input.get("step")
+
         if messages is None:
             raise ValueError("Messages is none")
 
-        if stage and type(stage) is not str:
-            raise ValueError("Stage should be of type string")
-
         state_machine = None
-        if stage:
-            state_machine = CompanyStateMachine.objects.filter(company_bot=companybot, stage=stage).first()
+        if step and type(step) is int:
+            state_machine = await sync_to_async(CompanyStateMachine.objects.get)(company_bot=companybot, step=step)
 
         chatbot_system_prompt = await sync_to_async(PromptBuilder.build_system_prompt)(company_bot=companybot, state_machine=state_machine)
         print(chatbot_system_prompt)
@@ -35,8 +34,8 @@ async def chatbot_response(companybot: CompanyBot, input: dict, stage: str | Non
             chatbot_tools = json.loads(str(companybot.tool_context)).get("content_tool")
 
         chatbot_response = handle_bedrock_model(
-            company_bot=companybot, system_prompt=chatbot_system_prompt,
-            messages=messages,tools=chatbot_tools, is_json_response=is_json_response
+            company_bot=companybot, system_prompt=chatbot_system_prompt, messages=messages,
+            tools=chatbot_tools, is_json_response=is_json_response, model_name=companybot.llm_model
         )
 
         return chatbot_response
@@ -66,8 +65,8 @@ async def evaluate_dataset(output, expected_output, evaluator_bot: CompanyBot):
             evaluator_tools = json.loads(str(evaluator_bot.tool_context)).get("content_tool")
 
         formatted_evaluator_user_message = evaluator_user_message.format_map({
-            "actual_output": output if type(output) is str else json.dumps(output),
-            "expect_output": expected_output if type(expected_output) is str else json.dumps(expected_output)
+            "actual_output": output if type(output) is str else json.dumps(output, indent=2),
+            "expect_output": expected_output if type(expected_output) is str else json.dumps(expected_output, indent=2)
         })
 
         ai_profile = await sync_to_async(get_ai_profile)()
@@ -78,8 +77,8 @@ async def evaluate_dataset(output, expected_output, evaluator_bot: CompanyBot):
         }])
 
         evaluator_output = handle_bedrock_model(
-            company_bot=evaluator_bot, system_prompt=evaluator_system_prompt,
-            messages=evaluator_messages,tools=evaluator_tools, is_json_response=True
+            company_bot=evaluator_bot, system_prompt=evaluator_system_prompt, messages=evaluator_messages,
+            tools=evaluator_tools, is_json_response=True, model_name=evaluator_bot.llm_model
         )
         evaluator_output_reason = evaluator_output.get("reason")
         evaluator_output_score = evaluator_output.get("score")
