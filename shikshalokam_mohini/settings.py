@@ -82,8 +82,11 @@ CORS_ALLOWED_METHODS = [
 
 ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', '').split(',')
 
-# ALLOWED_HOSTS.append(gethostbyname(gethostname()))
-
+ALLOWED_CIDR_NETS = os.getenv('ALLOWED_CIDR_NETS', None)
+if type(ALLOWED_CIDR_NETS) is str and ALLOWED_CIDR_NETS.strip() != '':
+    ALLOWED_CIDR_NETS = ALLOWED_CIDR_NETS.split(',')
+else:
+    ALLOWED_CIDR_NETS = []
 
 # Application definition
 
@@ -114,6 +117,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'allow_cidr.middleware.AllowCIDRMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
@@ -516,22 +520,22 @@ CRONJOBS = [
     '>> /tmp/delhi_shiksha_samvad_story_creation.log 2>&1'),
     ('0 12 * * *', 'chatbot.cron_tasks.shiksha_samvad.story_creation.create_story',
     '>> /tmp/shiksha_samvad_story_creation.log 2>&1'),
-    ('0 */2 * * *', 'chatbot.cron_tasks.telangana_ptm_pilot.school_classification.main',
+    ('0 1 * * *', 'chatbot.cron_tasks.telangana_ptm_pilot.school_classification.main',
     '>> /tmp/telangana_ptm_pilot_school_classification.log 2>&1'),
-    ('15 */2 * * *', 'chatbot.cron_tasks.telangana_ptm_pilot.metrics_extraction.extract_metrics',
+    ('15 1 * * *', 'chatbot.cron_tasks.telangana_ptm_pilot.metrics_extraction.extract_metrics',
     '>> /tmp/telangana_ptm_pilot_metrics_extraction.log 2>&1'),
     ('0 12 * * *', 'chatbot.cron_tasks.community_FGD.story_creation.create_story',
     '>> /tmp/community_FGD_story_creation.log 2>&1'),
-    ('0 12 * * *', 'chatbot.cron_tasks.odisha_youth.story_creation.create_story',
+    ('10 12 * * *', 'chatbot.cron_tasks.odisha_youth.story_creation.create_story',
     '>> /tmp/odisha_youth_story_creation.log 2>&1'),
-    ('0 12 * * *', 'chatbot.cron_tasks.pppi_set_1.story_creation.create_story',
+    ('20 12 * * *', 'chatbot.cron_tasks.pppi_set_1.story_creation.create_story',
     '>> /tmp/pppi_set_1_story_creation.log 2>&1'),
 
     ('0 12 * * *', 'chatbot.cron_tasks.pppi_set_2.story_creation.create_story',
     '>> /tmp/pppi_set_2_story_creation.log 2>&1'),
-    ('0 */2 * * *', 'chatbot.cron_tasks.stakeholder_fgd.district_classification.classify_districts',
+    ('30 1 * * *', 'chatbot.cron_tasks.stakeholder_fgd.district_classification.classify_districts',
     '>> /tmp/stakeholder_fgd_district_classification.log 2>&1'),
-    ('0 */2 * * *', 'chatbot.cron_tasks.student_fgd.district_classification.classify_districts',
+    ('40 1 * * *', 'chatbot.cron_tasks.student_fgd.district_classification.classify_districts',
     '>> /tmp/student_fgd_district_classification.log 2>&1'),
     ('0 12 * * *', 'chatbot.cron_tasks.stakeholder_fgd.story_creation.create_story',
     '>> /tmp/stakeholder_fgd_story_creation.log 2>&1'),
@@ -539,9 +543,9 @@ CRONJOBS = [
     '>> /tmp/student_fgd_story_creation.log 2>&1'),
     ('0 12 * * *', 'chatbot.cron_tasks.xylem.story_creation.create_story',
     '>> /tmp/xylem_story_creation.log 2>&1'),
-    ('0 */2 * * *', 'chatbot.cron_tasks.guest_discussion.state_categorisation.run_cron',
+    ('30 */12 * * *', 'chatbot.cron_tasks.guest_discussion.state_categorisation.run_cron',
     '>> /tmp/guest_discussion_state_categorisation.log 2>&1'),
-    ('0 */2 * * *', 'chatbot.cron_tasks.listening_activity.district_categorisation.run_cron',
+    ('0 4 * * *', 'chatbot.cron_tasks.listening_activity.district_categorisation.run_cron',
     '>> /tmp/listening_activity_district_categorisation.log 2>&1'),
     ('0 12 * * *', 'chatbot.cron_tasks.bihar_teacher_tool.story_creation.create_story',
     '>> /tmp/bihar_teacher_tool_story_creation.log 2>&1')
