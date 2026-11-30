@@ -214,14 +214,15 @@ class Command(BaseCommand):
 
     # ------------------------------------------------------------------ #
     def handle(self, *args, **opts):
-        output_dir = opts["output_dir"] or f"translation_report_{datetime.now():%Y%m%d_%H%M%S}"
-        self._open_csv_writers(output_dir)
+        opts["output_dir"] = opts["output_dir"] or f"translation_report_{datetime.now():%Y%m%d_%H%M%S}"
+        self._open_csv_writers(opts["output_dir"])
         try:
-            self._handle(output_dir, **opts)
+            self._handle(**opts)
         finally:
             self._close_csv_writers()
 
-    def _handle(self, output_dir, **opts):
+    def _handle(self, **opts):
+        output_dir = opts["output_dir"]
         # Empty list = no stage filter (all stages).
         stages = [s.strip() for s in (opts["statemachine"] or "").split(",") if s.strip()]
 
