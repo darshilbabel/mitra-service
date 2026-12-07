@@ -212,22 +212,33 @@
       var maxChoicesInput = panel.querySelector('input[name$="-max_choices"]');
       if(minChoicesInput && maxChoicesInput && !minChoicesInput.dataset.vb){
         minChoicesInput.dataset.vb = '1';
-        function validateMinMaxChoices(){
-          var minVal = parseInt(minChoicesInput.value, 10);
-          var maxVal = parseInt(maxChoicesInput.value, 10);
-          var errorElementId = maxChoicesInput.id + '_mmerr';
+        function setChoicesError(input, suffix, message){
+          var errorElementId = input.id + suffix;
           var existingError = document.getElementById(errorElementId);
           if(existingError) existingError.remove();
-          if(!isNaN(minVal) && !isNaN(maxVal) && maxVal < minVal){
+          if(message){
             var errorMessageElement = document.createElement('div');
             errorMessageElement.id = errorElementId;
             errorMessageElement.style.cssText = 'color:#ba2121;font-size:12px;margin-top:2px;';
-            errorMessageElement.textContent = 'Max choices must be \u2265 min choices.';
-            maxChoicesInput.parentElement.appendChild(errorMessageElement);
-            maxChoicesInput.style.borderColor = '#ba2121';
+            errorMessageElement.textContent = message;
+            input.parentElement.appendChild(errorMessageElement);
+            input.style.borderColor = '#ba2121';
           } else {
-            maxChoicesInput.style.borderColor = '';
+            input.style.borderColor = '';
           }
+        }
+        function validateMinMaxChoices(){
+          var minVal = parseInt(minChoicesInput.value, 10);
+          var maxVal = parseInt(maxChoicesInput.value, 10);
+          var minErr = (!isNaN(minVal) && minVal < 1) ? 'Min choices must be at least 1.' : '';
+          var maxErr = '';
+          if(!isNaN(maxVal) && maxVal < 1){
+            maxErr = 'Max choices must be at least 1.';
+          } else if(!isNaN(minVal) && !isNaN(maxVal) && maxVal < minVal){
+            maxErr = 'Max choices must be \u2265 min choices.';
+          }
+          setChoicesError(minChoicesInput, '_minerr', minErr);
+          setChoicesError(maxChoicesInput, '_mmerr', maxErr);
         }
         minChoicesInput.addEventListener('input', validateMinMaxChoices);
         maxChoicesInput.addEventListener('input', validateMinMaxChoices);

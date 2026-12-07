@@ -1,19 +1,21 @@
 import logging
 import traceback
+
 from django.contrib.auth.hashers import check_password
+from django.contrib.sessions.backends.db import SessionStore
+from django.db import IntegrityError, transaction
+from django.http import JsonResponse
+from rest_framework.decorators import api_view
 from rest_framework.response import Response
-from rest_framework.decorators import api_view, authentication_classes
-from chatbot.models import ProfileType
-from chatbot.models.geo_models import ProfileAddress
+from rest_framework_simplejwt.tokens import RefreshToken
+
 from chatbot.models.auth_models import BlacklistedToken
-from chatbot.models.company_models import Company, CompanyBot
+from chatbot.models.company_models import Company, Flow
+from chatbot.models.geo_models import ProfileAddress
 from chatbot.models.profile_models import Profile
 from chatbot.serializer.profile_serializer import ProfileSerializer
-from django.http import JsonResponse
-from django.contrib.sessions.backends.db import SessionStore
-from rest_framework_simplejwt.tokens import RefreshToken
 from chatbot.translate.ai4Bharat.transliterate import call_ai4bharat_transliterate_api
-from chatbot.models.company_models import Flow
+from chatbot.utils.session_auth import find_mitra_profile
 
 logger = logging.getLogger('django')
 
@@ -31,22 +33,27 @@ def generate_session_id(request):
 @api_view(['POST'])
 def post_profile(request):
     try:
-        data = request.data
-        if not ('email' in data and 'company' in data):
-            return Response({
-               'status': 'error',
-               'message': 'email and subdomain/company are mandatory'
-            }, status=400)
-        company_slug = data.get('company')
-        company = Company.objects.get(slug=company_slug)
+        # Copy so the body can be edited. userid is never accepted from the body:
+        # it comes only from the verified x-auth-token.
+        data = request.data.copy()
+        data.pop('userid', None)
 
-        email = data['email']
+        # device_id is the browser key (mitra_unique_device_id). It is stored in Profile.email.
+        device_id = (data.get('device_id') or '').strip()
+        if not device_id or 'company' not in data:
+            return Response({
+                'status': 'error',
+                'message': 'device_id and company are mandatory'
+            }, status=400)
+
+        company = Company.objects.get(slug=data.get('company'))
+        details = getattr(request, 'user_details', None)
+
         first_name = data.get('first_name', '')
         target_language = data.get('preferred_route', None)
         if first_name and first_name != '' and target_language:
-            source_language='en'
             first_names = call_ai4bharat_transliterate_api(
-                source_language=source_language, target_language=target_language, message_body=first_name
+                source_language='en', target_language=target_language, message_body=first_name
             )
             if first_names and isinstance(first_names, dict):
                 first_names = first_names.get('content', [])
@@ -55,31 +62,43 @@ def post_profile(request):
 
         # handling the latest flow
         flow_route = data.get('latest_flow', None)
-
         if flow_route:
             flow = Flow.objects.values('id').get(flow_route=flow_route)
             data['latest_flow'] = flow.get('id')
 
-        profile = Profile.objects.filter(email=email, company=company).first()
-        if profile:
-            serializer = ProfileSerializer(profile, data=data)
-        else:
-            phone = data.get('phone', None)
-            if phone:
-                profile = Profile.objects.filter(phone=phone, company=company)
-                if len(profile) > 0:
-                    serializer = ProfileSerializer(profile[0])
-                    return Response(serializer.data)
-            serializer = ProfileSerializer(data=data)
-        if serializer.is_valid():
-            serializer.save(company=company)
-            return Response(serializer.data)
-        else:
+        profile, error = find_mitra_profile(company, device_id, details)
+        if error:
+            return Response({'status': 'error', 'message': error[1]}, status=error[0])
+        if profile is not None:
+            return Response(ProfileSerializer(profile).data)
+
+        # The stored email is always the browser key, never the Elevate email.
+        data['email'] = device_id
+
+        serializer = ProfileSerializer(data=data)
+        if not serializer.is_valid():
             return Response({
                 'status': 'error',
                 'message': 'Invalid data',
                 'errors': serializer.errors
             }, status=400)
+
+        save_kwargs = {'company': company}
+        if details is not None:
+            save_kwargs['userid'] = details.userId
+        try:
+            with transaction.atomic():
+                serializer.save(**save_kwargs)
+        except IntegrityError:
+            # Another request created this profile first. Return that row.
+            profile, error = find_mitra_profile(company, device_id, details)
+            if error:
+                return Response({'status': 'error', 'message': error[1]}, status=error[0])
+            if profile is None:
+                return Response({'status': 'error', 'message': 'Profile could not be saved'}, status=409)
+            return Response(ProfileSerializer(profile).data)
+
+        return Response(serializer.data)
 
     except Company.DoesNotExist:
         return Response({
@@ -130,24 +149,23 @@ def login(request):
                         'company': p.company.slug,
                         'state': state
                     }, status=200)
-                else:
-                    logger.error('Password incorrect')
-                    return Response({
-                        'status': 'error',
-                        'message': 'Password is incorrect'
-                    }, status=401)
-            else:
-                logger.error('Profile does not exist')
+                logger.error('Password incorrect')
                 return Response({
                     'status': 'error',
-                    'message': 'Profile does not exist'
-                }, status=400)
-        else:
-            logger.error('Email and Password are mandatory')
+                    'message': 'Password is incorrect'
+                }, status=401)
+
+            logger.error('Profile does not exist')
             return Response({
                 'status': 'error',
-                'message': 'Email and Password are mandatory'
+                'message': 'Profile does not exist'
             }, status=400)
+
+        logger.error('Email and Password are mandatory')
+        return Response({
+            'status': 'error',
+            'message': 'Email and Password are mandatory'
+        }, status=400)
     except Exception as e:
         traceback.print_exc()
         return Response({
@@ -159,8 +177,9 @@ def login(request):
 @api_view(['POST'])
 def logout(request):
     try:
-        # Blacklist the token
-        token = request.headers.get('Authorization', '').split(' ')[1]
+        # Blacklist the token, if an Authorization header with a token was sent.
+        parts = request.headers.get('Authorization', '').split(' ')
+        token = parts[1] if len(parts) == 2 else None
         if token:
             BlacklistedToken.objects.create(token=token)
 
@@ -180,5 +199,3 @@ def logout(request):
             'status': 'error',
             'message': str(e)
         }, status=500)
-
-

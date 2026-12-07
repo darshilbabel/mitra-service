@@ -1,9 +1,5 @@
 import logging
-import os
 
-import jwt
-from django.http import JsonResponse
-from jwt import ExpiredSignatureError, InvalidTokenError
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
@@ -12,14 +8,19 @@ from chatbot.models.company_models import CompanyBot, CompanyStateMachine
 from chatbot.models.enums import OperationTypeChoices, TextConversionType
 from chatbot.utils.audio_provider_utils import text_translate_provider
 from chatbot.utils.chat_utils import get_ai_profile, build_validation_response
+from chatbot.utils.profile_autofill import auto_fill_profile_steps
 from chatbot.utils.langfuse_client import get_langfuse_client
 from chatbot.utils.ptm_utils.chat_utils import save_question_answer_utils
 from chatbot.utils.transliterate_utils import transliterate_text
-from langfuse import observe
+from chatbot.utils.session_auth import (
+    attach_user_to_session,
+    bind_profile_to_session,
+    resolve_request_profile,
+    session_owned_by_other_user,
+)
+
 
 langfuse = get_langfuse_client()
-
-JWT_PUBLIC_KEY = os.getenv("JWT_PUBLIC_KEY")
 
 logger = logging.getLogger("django")
 
@@ -36,8 +37,6 @@ def save_chats_view(request):
     if not message or not session:
         return Response({"error": "message and session are required."}, status=400)
 
-    print("message: ", message)
-
     try:
         ai_user = get_ai_profile()
     except Profile.DoesNotExist:
@@ -49,7 +48,6 @@ def save_chats_view(request):
             user_profile = chat_session.profile
     except ChatSession.DoesNotExist:
         return Response({"error": "chat_session not found."}, status=400)
-
 
     if role == 'bot':
         sender = ai_user
@@ -69,7 +67,6 @@ def save_chats_view(request):
         chunks=chunks
     )
 
-
     return Response({
         'status': 'ok',
         'message': 'Message saved successfully!'
@@ -80,57 +77,34 @@ def save_chats_view(request):
 def create_chatsession(request):
     body = request.data
     session = body.get('session')
-    email = body.get('email')
-    preferred_language =  body.get('preferred_language', {}).get('value')
+    preferred_language = (body.get('preferred_language') or {}).get('value')
 
-    access_token = request.headers.get("X-auth-token")
-    if not access_token:
-        return JsonResponse({"message": "Access token missing"}, status=401)
+    # Verified by JWTAuthMiddleware. None for guests and invalid tokens.
+    details = getattr(request, 'user_details', None)
 
-    try:
-        decoded = jwt.decode(
-            access_token,
-            JWT_PUBLIC_KEY,
-            algorithms=["HS256"]
-        )
-        user_id = decoded.get("data", {}).get("id")
-        first_name = decoded.get("data", {}).get("name")
-        user_roles = decoded.get("roles", [])
-
-    except ExpiredSignatureError:
-        return JsonResponse({"message": "Access token expired"}, status=401)
-
-    except InvalidTokenError:
-        return JsonResponse({"message": "Invalid access token"}, status=401)
-
+    # device_id is the browser key (mitra_unique_device_id). Guests must send it.
+    device_id = body.get('device_id') or None
 
     if not session:
         return Response({"error": "session is required."}, status=400)
 
-    if not email:
-        return Response({"error": "Email is required."}, status=400)
+    if details is None and not device_id:
+        return Response({"error": "device_id is required for guests."}, status=400)
 
     try:
         company = Company.objects.get(slug='shikshalokamstaging')
     except Exception as e:
         return Response({"error": f"{e}"}, status=400)
 
-    profile, created = Profile.objects.get_or_create(
-        userid = user_id,
-        defaults={
-            'first_name': first_name,
-            'email': email,
-            'password': 'grit@123',
-            'preferred_route': preferred_language,
-            'company': company,
-            "designation": user_roles
-        }
-    )
+    profile, error = resolve_request_profile(company, device_id, details)
+    if error:
+        status_code, error_message = error
+        return Response({"error": error_message}, status=status_code)
 
     bot_route = body.get("bot_route")
     language = body.get("language", "en")
 
-    c, created = (
+    chat_session, created = (
         ChatSession.objects.select_related("company_bot")
         .only(
             "id",
@@ -140,6 +114,8 @@ def create_chatsession(request):
             "session_type",
             "profile_id",
             "company_bot__id",
+            "user_id",
+            "user_profile",
         )
         .get_or_create(
             session=session,
@@ -150,25 +126,33 @@ def create_chatsession(request):
         )
     )
 
+    # A session bound to another Elevate user cannot be reused by this request.
+    if session_owned_by_other_user(chat_session, details):
+        return Response({"error": "This session belongs to another user."}, status=409)
+
+    # Binds user_id and user_profile, and the profile for sessions created without one.
+    attach_user_to_session(chat_session, details)
+    bind_profile_to_session(chat_session, profile)
+
     first_bot_question = None
     translated_bot_question = None
-    current_step = c.current_step
+    current_step = chat_session.current_step
     first_operation_type = None
 
-    company_bot = c.company_bot
+    company_bot = chat_session.company_bot
     if not company_bot and bot_route:
         company_bot = CompanyBot.objects.filter(route=bot_route).first()
-        if company_bot and not c.company_bot:
-            c.company_bot = company_bot
-            c.save(update_fields=["company_bot"])
+        if company_bot and not chat_session.company_bot:
+            chat_session.company_bot = company_bot
+            chat_session.save(update_fields=["company_bot"])
 
     first_bot_audio_s3_url = None
     first_validations = None
 
     if company_bot:
-        if c.current_step is not None:
+        if chat_session.current_step is not None:
             first_state = CompanyStateMachine.objects.filter(
-                company_bot=company_bot, step=c.current_step
+                company_bot=company_bot, step=chat_session.current_step
             ).first()
         else:
             first_state = CompanyStateMachine.objects.filter(
@@ -177,9 +161,9 @@ def create_chatsession(request):
 
         if first_state:
             current_step = first_state.step
-            if c.current_step != current_step:
-                c.current_step = current_step
-                c.save(update_fields=["current_step"])
+            if chat_session.current_step != current_step:
+                chat_session.current_step = current_step
+                chat_session.save(update_fields=["current_step"])
 
             first_bot_question = first_state.bot_question
             first_operation_type = first_state.operation_type
@@ -217,9 +201,9 @@ def create_chatsession(request):
             if created
             else "Chatsession already exists!",
             "chatsession": {
-                "session": c.session,
-                "session_status": c.session_status,
-                "profile_id": profile.id,
+                "session": chat_session.session,
+                "session_status": chat_session.session_status,
+                "profile_id": chat_session.profile_id,
             },
             # Backward-compatible keys
             "first_bot_question": first_bot_question,
@@ -256,7 +240,6 @@ def save_ptm_chats(request):
     sent_at = body.get('sent_at')
     audio_file = body.get('audio_url')
     service = body.get('service')
-    # should_transliterate = body.get('should_transliterate', False)
 
     if not question or not session or not answer:
         return Response({"error": "question, answer and session are required."}, status=400)
@@ -265,20 +248,11 @@ def save_ptm_chats(request):
         profile_id=profile_id, flow=flow, session=session, sequence=sequence, status=status,
         language=language, question_id=question_id, sent_at=sent_at, question=question,
         translated_message=translated_message, answer=answer,
-        audio_file=audio_file, answer_id=answer_id, service=service
-        # should_transliterate=should_transliterate,
+        audio_file=audio_file, answer_id=answer_id, service=service,
     )
 
     if res.get("status") != 200:
         return Response(res, status=res.get("status"))
-
-    # if status == "COMPLETED":
-    #     create_ptm_report.delay(
-    #         profile_id=profile_id,
-    #         session=session,
-    #         flow=flow,
-    #         language=language
-    #     )
 
     return Response(
         {"status": "ok", "message": res.get("message", "Message saved successfully!")},
@@ -289,18 +263,32 @@ def save_ptm_chats(request):
 @api_view(["POST"])
 def non_llm_chat_view(request):
     """
-    Guest HTTP endpoint for NON_LLM state machine steps.
-    No auth required. Saves user message, advances step, returns next bot question.
+    NON_LLM state machine endpoint for guests and logged-in users.
+    JWTAuthMiddleware sets request.user_details for a valid x-auth-token; guests get None.
     """
-
     body = request.data
     session = body.get("session")
-    profile_id = body.get("profile_id")
+    device_id = body.get("device_id") or None
     message = body.get("message")
     asr_audio = body.get("asr_audio")
     language = body.get("language", "en")
     flow_name = body.get("flow_name", None)
     company_bot = body.get("company_bot", None)
+
+    # Verified by JWTAuthMiddleware. None for guests and invalid tokens.
+    details = getattr(request, "user_details", None)
+
+    # Shape the auto-fill helper expects. Empty for guests, so auto-fill is skipped.
+    user_details = {}
+    if details is not None:
+        profile_data = details.userProfile
+        if profile_data:
+            user_details = {"userId": details.userId, "userProfile": profile_data}
+        else:
+            logger.warning(
+                "non_llm_chat_view: user/read failed for user %s: %s",
+                details.userId, details.profileError,
+            )
 
     missing = [
         f
@@ -325,15 +313,28 @@ def non_llm_chat_view(request):
                 "session_type",
                 "profile_id",
                 "company_bot_id",
+                "user_id",
+                "user_profile",
             )
             .get(session=session)
         )
     except ChatSession.DoesNotExist:
+        if details is None and not device_id:
+            return Response({"error": "device_id is required for guests."}, status=400)
+
         resolved_company_bot = None
         if company_bot:
             resolved_company_bot = CompanyBot.objects.filter(id=company_bot).first()
             if not resolved_company_bot:
                 return Response({"error": "Invalid company_bot."}, status=400)
+
+        company = resolved_company_bot.company if resolved_company_bot else None
+        profile, error = resolve_request_profile(company, device_id, details)
+        if error:
+            status_code, error_message = error
+            return Response({"error": error_message}, status=status_code)
+        if profile is None:
+            return Response({"error": "Profile not found for this session."}, status=400)
 
         initial_step = 1
         if resolved_company_bot:
@@ -344,7 +345,7 @@ def non_llm_chat_view(request):
                 initial_step = first_state.step
 
         chat_session = ChatSession(
-            profile_id=profile_id,
+            profile=profile,
             current_step=initial_step,
             language=language,
             company_bot=resolved_company_bot,
@@ -355,8 +356,25 @@ def non_llm_chat_view(request):
         chat_session.save()
         is_new_session = True
 
+    # A session bound to another Elevate user cannot be used by this request.
+    if session_owned_by_other_user(chat_session, details):
+        return Response({"error": "This session belongs to another user."}, status=409)
+
+    # A session created without a profile (for example by a guest) gets one bound once.
+    # A session that already has a profile keeps it, so its sender cannot change.
+    if chat_session.profile_id is None and chat_session.company_bot_id:
+        profile, error = resolve_request_profile(
+            chat_session.company_bot.company, device_id, details
+        )
+        if error:
+            status_code, error_message = error
+            return Response({"error": error_message}, status=status_code)
+        bind_profile_to_session(chat_session, profile)
+
+    attach_user_to_session(chat_session, details)
+
     if chat_session.session_status == ChatStatus.COMPLETED:
-        return Response({ "error": "Chat session is already marked as completed" }, status=400)
+        return Response({"error": "Chat session is already marked as completed"}, status=400)
 
     company_bot_id = chat_session.company_bot_id
 
@@ -371,14 +389,16 @@ def non_llm_chat_view(request):
     else:
         current_step = chat_session.current_step
 
+    # Shared with the re-query after a profile auto-fill below, so both build the same response.
+    step_fields = (
+        "step", "name", "operation_type", "bot_question", "translations", "text_conversion_type",
+        "validate_method", "validation_type", "render_as", "error_message",
+        "validation_config", "min_choices", "max_choices",
+    )
     subsequent_states = list(
         CompanyStateMachine.objects.filter(
             company_bot_id=company_bot_id, step__gte=current_step
-        ).order_by('step')[:3].values(
-            "step", "name", "operation_type", "bot_question", "translations", "text_conversion_type",
-            "validate_method", "validation_type", "render_as", "error_message",
-            "validation_config", "min_choices", "max_choices",
-        )
+        ).order_by('step')[:3].values(*step_fields)
     )
 
     states = {state["step"]: state for state in subsequent_states}
@@ -410,15 +430,8 @@ def non_llm_chat_view(request):
 
     next_step = next_state["step"]
 
-    sender_id: int | None = None
-    if profile_id:
-        try:
-            sender_id = Profile.objects.values_list("id", flat=True).get(id=profile_id)
-        except Profile.DoesNotExist:
-            sender_id = chat_session.profile_id
-    else:
-        sender_id = chat_session.profile_id
-
+    # The session's profile is the sender. It is bound once above, so it cannot change later.
+    sender_id = chat_session.profile_id
     if sender_id is None:
         return Response({"error": "No profile resolved for this session."}, status=400)
 
@@ -451,7 +464,6 @@ def non_llm_chat_view(request):
                     is_sentence=True
                 )
                 if translation_result and translation_result.get("status") == 200:
-
                     translated_user_message = translation_result.get("content")
                     if translated_user_message and isinstance(translated_user_message, list) and len(translated_user_message) > 0:
                         translated_user_message = translated_user_message[0]
@@ -475,6 +487,54 @@ def non_llm_chat_view(request):
     logger.info(
         f"non_llm_chat_view: saved CompanyChat id={company_chat.id} for session={session} step={current_step}"
     )
+
+    # Profile auto-fill for logged-in users with profile data. Guests skip this block.
+    autofill = {"step": next_step, "filled_steps": [], "completed": False}
+    if user_details:
+        autofill = auto_fill_profile_steps(
+            chat_session,
+            company_bot_id,
+            start_step=next_step,
+            user_profile=user_details.get("userProfile"),
+            profile_id=sender_id,
+            language=language,
+        )
+    if autofill["filled_steps"]:
+        if autofill["completed"]:
+            chat_session.current_step = autofill["step"]
+            chat_session.session_status = ChatStatus.COMPLETED
+            chat_session.save(update_fields=["current_step", "session_status"])
+            logger.info(
+                f"non_llm_chat_view: session={session} completed by profile auto-fill at step={autofill['step']}"
+            )
+            return Response(
+                {
+                    "is_complete": True,
+                    "step": autofill["step"],
+                    "bot_message": None,
+                    "translated_bot_message": None,
+                    "audio_s3_url": None,
+                    "operation_type": None,
+                    "is_new_session": is_new_session,
+                    "validations": None,
+                },
+                status=200,
+            )
+
+        next_step = autofill["step"]
+        chat_session.current_step = next_step
+        landed_states = list(
+            CompanyStateMachine.objects.filter(
+                company_bot_id=company_bot_id, step__gte=next_step
+            ).order_by("step")[:2].values(*step_fields)
+        )
+        next_state = landed_states[0] if landed_states and landed_states[0]["step"] == next_step else None
+        next_to_next_state = landed_states[1] if next_state and len(landed_states) > 1 else None
+        if not next_state:
+            chat_session.current_step = autofill["filled_steps"][-1]
+            chat_session.session_status = ChatStatus.COMPLETED
+            chat_session.save(update_fields=["current_step", "session_status"])
+            return Response({"error": "Chat session is already marked as completed"}, status=400)
 
     update_fields = ["current_step"]
     if not next_to_next_state:

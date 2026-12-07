@@ -136,6 +136,103 @@ class ConfigurableValidationsTest(TestCase):
         self.assertIsNotNone(instance.error_message)
         self.assertEqual(instance.error_message[0]["key"], "required")
 
+    def test_min_max_choices_reject_zero(self):
+        """Test min_choices and max_choices reject 0 and accept >= 1 or None."""
+        from chatbot.models.enums import TextConversionType, PreProcessType, PreProcessOutputMode, PostProcessType, PostProcessOutputMode
+
+        sm_invalid = CompanyStateMachine(
+            company_bot=self.bot,
+            name="Step Zero Choices",
+            step=99,
+            operation_type=OperationTypeChoices.NON_LLM,
+            min_choices=0,
+            max_choices=0,
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            sm_invalid.full_clean()
+        self.assertIn("min_choices", ctx.exception.message_dict)
+        self.assertIn("max_choices", ctx.exception.message_dict)
+
+        prefix = "companystatemachine_set-99"
+        form_data = {
+            f"{prefix}-company_bot": self.bot.id,
+            f"{prefix}-name": "Step Zero Form",
+            f"{prefix}-step": 99,
+            f"{prefix}-text_conversion_type": TextConversionType.TRANSLATE,
+            f"{prefix}-preprocess_type": PreProcessType.NONE,
+            f"{prefix}-preprocess_output_mode": PreProcessOutputMode.NONE,
+            f"{prefix}-postprocess_type": PostProcessType.NONE,
+            f"{prefix}-postprocess_output_mode": PostProcessOutputMode.NONE,
+            f"{prefix}-operation_type": OperationTypeChoices.NON_LLM,
+            f"{prefix}-validate_method": ValidateMethodChoices.FE,
+            f"{prefix}-validation_type": ValidationTypeChoices.MULTIPLE_CHOICE,
+            f"{prefix}-render_as": RenderAsChoices.BUTTONS,
+            f"{prefix}-min_choices": 0,
+            f"{prefix}-max_choices": 0,
+        }
+        form = CompanyStateMachineForm(data=form_data, prefix=prefix)
+        self.assertFalse(form.is_valid())
+        self.assertIn("min_choices", form.errors)
+        self.assertIn("max_choices", form.errors)
+
+    def test_data_migration_replaces_zero_choices_and_unblocks_translation_save(self):
+        """Test 0104 data migration converts 0 to 1, preserves positive/NULL values, and unblocks save."""
+        import importlib
+        from django.apps import apps
+
+        migration_mod = importlib.import_module(
+            "chatbot.migrations.0104_alter_companystatemachine_max_choices_and_more"
+        )
+
+        sm_zero = CompanyStateMachine.objects.create(
+            company_bot=self.bot,
+            name="Legacy Zero Step",
+            step=90,
+            operation_type=OperationTypeChoices.NON_LLM,
+        )
+        sm_null_pos = CompanyStateMachine.objects.create(
+            company_bot=self.bot,
+            name="Null And Positive Step",
+            step=91,
+            operation_type=OperationTypeChoices.NON_LLM,
+            min_choices=None,
+            max_choices=2,
+        )
+        sm_pos = CompanyStateMachine.objects.create(
+            company_bot=self.bot,
+            name="Positive Step",
+            step=92,
+            operation_type=OperationTypeChoices.NON_LLM,
+            min_choices=2,
+            max_choices=4,
+        )
+
+        # Simulate legacy 0 values stored in DB prior to MinValueValidator(1)
+        CompanyStateMachine.objects.filter(pk=sm_zero.pk).update(min_choices=0, max_choices=0)
+        sm_zero.refresh_from_db()
+
+        sm_zero.translations = {"hi": {"text": "test"}}
+        with self.assertRaises(ValidationError):
+            sm_zero.save(update_fields=["translations"])
+
+        migration_mod.replace_zero_choices_with_one(apps, None)
+
+        sm_zero.refresh_from_db()
+        sm_null_pos.refresh_from_db()
+        sm_pos.refresh_from_db()
+
+        self.assertEqual(sm_zero.min_choices, 1)
+        self.assertEqual(sm_zero.max_choices, 1)
+        self.assertIsNone(sm_null_pos.min_choices)
+        self.assertEqual(sm_null_pos.max_choices, 2)
+        self.assertEqual(sm_pos.min_choices, 2)
+        self.assertEqual(sm_pos.max_choices, 4)
+
+        sm_zero.translations = {"hi": {"text": "test"}}
+        sm_zero.save(update_fields=["translations"])
+        sm_zero.refresh_from_db()
+        self.assertEqual(sm_zero.translations, {"hi": {"text": "test"}})
+
     def test_company_bot_serializer_includes_validations_for_all_steps(self):
         """Test CompanyBotSerializer returns validations for every state machine step."""
         serializer = CompanyBotSerializer(self.bot)

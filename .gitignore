@@ -27,3 +27,5 @@ primer.md
 project-memory.md
 .venv311/
 staticfiles/
+.refact
+uv.lock
